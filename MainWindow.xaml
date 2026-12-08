@@ -13,9 +13,9 @@
         Closing="Window_Closing">
 
     <Grid>
-        <!-- GPU-Accelerated OpenGL/ANGLE SkiaSharp Surface -->
-        <skia:SKGLElement x:Name="SkiaCanvas"
-                          PaintSurface="SkiaCanvas_PaintSurface" />
+        <!-- SkiaSharp Surface -->
+        <skia:SKElement x:Name="SkiaCanvas"
+                        PaintSurface="SkiaCanvas_PaintSurface" />
 
         <!-- Auto-Hiding Floating HUD -->
         <Border x:Name="HudBar"

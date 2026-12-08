@@ -39,20 +39,16 @@ public partial class MainWindow : Window
     private readonly SKPaint _bgPaint = new();
     private readonly SKPaint _starPaint = new() { IsAntialias = true };
     private readonly SKPaint _auroraFillPaint = new() { IsAntialias = true, BlendMode = SKBlendMode.Plus };
-    private readonly SKPaint _auroraEdgePaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, BlendMode = SKBlendMode.Plus };
+    private readonly SKPaint _auroraGlowEdgePaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, BlendMode = SKBlendMode.Plus };
+    private readonly SKPaint _auroraCoreEdgePaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, BlendMode = SKBlendMode.Plus };
     private readonly SKPaint _glowPaint = new() { BlendMode = SKBlendMode.Plus };
     private readonly SKPaint _spikePaint = new() { IsAntialias = true, StrokeCap = SKStrokeCap.Round, StrokeWidth = 3.5f, BlendMode = SKBlendMode.Plus };
     private readonly SKPaint _streakPaint = new() { IsAntialias = true, StrokeCap = SKStrokeCap.Round, BlendMode = SKBlendMode.Plus };
-    private readonly SKPaint _wavePaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, BlendMode = SKBlendMode.Plus };
+    private readonly SKPaint _waveGlowPaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, BlendMode = SKBlendMode.Plus };
+    private readonly SKPaint _waveCorePaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, BlendMode = SKBlendMode.Plus };
     private readonly SKPaint _barPaint = new() { IsAntialias = true };
     private readonly SKPaint _reflectPaint = new() { IsAntialias = true };
     private readonly SKPaint _peakPaint = new() { IsAntialias = true, Color = new SKColor(240, 253, 250, 230) };
-
-    private readonly SKMaskFilter _blur18 = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 18f);
-    private readonly SKMaskFilter _blur12 = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 12f);
-    private readonly SKMaskFilter _blur6 = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 6f);
-    private readonly SKMaskFilter _blur3 = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 3f);
-    private readonly SKMaskFilter _blur2_5 = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 2.5f);
 
     private readonly SKPath _reusablePath = new();
     private readonly SKPath _reusableEdgePath = new();
@@ -207,13 +203,13 @@ public partial class MainWindow : Window
     }
 
     // =========================================================================
-    // GPU-ACCELERATED SKIASHARP RENDERING DISPATCHER
+    // HIGH-SPEED SKIASHARP RENDERING DISPATCHER
     // =========================================================================
-    private void SkiaCanvas_PaintSurface(object? sender, SKPaintGLSurfaceEventArgs e)
+    private void SkiaCanvas_PaintSurface(object? sender, SKPaintSurfaceEventArgs e)
     {
         SKCanvas canvas = e.Surface.Canvas;
-        int w = e.BackendRenderTarget.Width;
-        int h = e.BackendRenderTarget.Height;
+        int w = e.Info.Width;
+        int h = e.Info.Height;
         if (w <= 0 || h <= 0) return;
 
         // Delta-time normalization so animation speed stays identical at 60Hz, 120Hz, or 240Hz
@@ -289,19 +285,19 @@ public partial class MainWindow : Window
         }
 
         DrawAuroraCurtain(canvas, w, h, bands, 0.44f, 0.42f, 1.8f, 0.0f,
-            new SKColor(16, 185, 129, 210), new SKColor(139, 92, 246, 130), _blur18);
+            new SKColor(16, 185, 129, 175), new SKColor(139, 92, 246, 110), glowWidth: 16f);
 
         DrawAuroraCurtain(canvas, w, h, bands, 0.54f, 0.48f, 2.5f, 2.1f,
-            new SKColor(52, 211, 153, 235), new SKColor(56, 189, 248, 145), _blur12);
+            new SKColor(52, 211, 153, 195), new SKColor(56, 189, 248, 125), glowWidth: 12f);
 
         DrawAuroraCurtain(canvas, w, h, bands, 0.64f, 0.52f, 3.2f, 4.3f,
-            new SKColor(110, 231, 183, 250), new SKColor(168, 85, 247, 150), _blur6);
+            new SKColor(110, 231, 183, 215), new SKColor(168, 85, 247, 135), glowWidth: 8f);
     }
 
     private void DrawAuroraCurtain(
         SKCanvas canvas, int w, int h, float[] bands,
         float baseYRatio, float heightScale, float freqMult, float phaseOffset,
-        SKColor bottomColor, SKColor midColor, SKMaskFilter blurFilter)
+        SKColor bottomColor, SKColor midColor, float glowWidth)
     {
         int segments = BandCount;
         float stepX = (float)w / (segments - 1);
@@ -340,14 +336,14 @@ public partial class MainWindow : Window
         _reusablePath.LineTo(_topPts[0]);
         _reusablePath.Close();
 
+        // Smooth vertical gradient fade replaces expensive fullscreen Gaussian blur
         using var gradient = SKShader.CreateLinearGradient(
-            new SKPoint(0, baseY + 40),
+            new SKPoint(0, baseY + 35),
             new SKPoint(0, baseY - h * heightScale),
-            new[] { bottomColor, midColor, SKColors.Transparent },
-            new[] { 0.0f, 0.45f, 1.0f },
+            new[] { SKColors.Transparent, bottomColor, midColor, SKColors.Transparent },
+            new[] { 0.0f, 0.12f, 0.52f, 1.0f },
             SKShaderTileMode.Clamp);
 
-        _auroraFillPaint.MaskFilter = blurFilter;
         _auroraFillPaint.Shader = gradient;
         canvas.DrawPath(_reusablePath, _auroraFillPaint);
         _auroraFillPaint.Shader = null;
@@ -357,10 +353,14 @@ public partial class MainWindow : Window
         for (int i = 1; i < segments; i++)
             _reusableEdgePath.LineTo(_bottomPts[i]);
 
-        _auroraEdgePaint.StrokeWidth = 2.5f + _highEnergy * 3f;
-        _auroraEdgePaint.Color = bottomColor.WithAlpha(220);
-        _auroraEdgePaint.MaskFilter = _blur3;
-        canvas.DrawPath(_reusableEdgePath, _auroraEdgePaint);
+        // Two-pass additive stroke (wide soft halo + bright core) instead of software MaskFilter blur
+        _auroraGlowEdgePaint.StrokeWidth = glowWidth + _highEnergy * 5f;
+        _auroraGlowEdgePaint.Color = bottomColor.WithAlpha(55);
+        canvas.DrawPath(_reusableEdgePath, _auroraGlowEdgePaint);
+
+        _auroraCoreEdgePaint.StrokeWidth = 2.2f + _highEnergy * 2.5f;
+        _auroraCoreEdgePaint.Color = bottomColor.WithAlpha(220);
+        canvas.DrawPath(_reusableEdgePath, _auroraCoreEdgePaint);
     }
 
     // =========================================================================
@@ -476,10 +476,14 @@ public partial class MainWindow : Window
             else _reusablePath.LineTo(x, y);
         }
 
-        _wavePaint.StrokeWidth = 3.2f + _bassEnergy * 3f;
-        _wavePaint.Color = color;
-        _wavePaint.MaskFilter = _blur2_5;
-        canvas.DrawPath(_reusablePath, _wavePaint);
+        // Two-pass additive glow (soft wide aura + crisp inner wave)
+        _waveGlowPaint.StrokeWidth = 9f + _bassEnergy * 6f;
+        _waveGlowPaint.Color = color.WithAlpha(55);
+        canvas.DrawPath(_reusablePath, _waveGlowPaint);
+
+        _waveCorePaint.StrokeWidth = 2.8f + _bassEnergy * 2.5f;
+        _waveCorePaint.Color = color;
+        canvas.DrawPath(_reusablePath, _waveCorePaint);
     }
 
     // =========================================================================
@@ -561,7 +565,6 @@ public partial class MainWindow : Window
             HudBar.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(180)));
         }
 
-        // Reset hide timer without recreating Storyboards on every mouse pixel
         _hudHideTimer.Stop();
         _hudHideTimer.Start();
     }
@@ -606,19 +609,16 @@ public partial class MainWindow : Window
         _bgPaint.Dispose();
         _starPaint.Dispose();
         _auroraFillPaint.Dispose();
-        _auroraEdgePaint.Dispose();
+        _auroraGlowEdgePaint.Dispose();
+        _auroraCoreEdgePaint.Dispose();
         _glowPaint.Dispose();
         _spikePaint.Dispose();
         _streakPaint.Dispose();
-        _wavePaint.Dispose();
+        _waveGlowPaint.Dispose();
+        _waveCorePaint.Dispose();
         _barPaint.Dispose();
         _reflectPaint.Dispose();
         _peakPaint.Dispose();
-        _blur18.Dispose();
-        _blur12.Dispose();
-        _blur6.Dispose();
-        _blur3.Dispose();
-        _blur2_5.Dispose();
         _reusablePath.Dispose();
         _reusableEdgePath.Dispose();
     }
