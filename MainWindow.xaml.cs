@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using NAudio.Dsp;
@@ -26,14 +27,48 @@ public partial class MainWindow : Window
     private readonly float[] _rightWave = new float[256];
     private readonly object _audioLock = new();
 
+    // Reusable render-thread buffers (zero per-frame heap allocations)
+    private readonly float[] _bandsRender = new float[BandCount];
+    private readonly float[] _peaksRender = new float[BandCount];
+    private readonly float[] _leftRender = new float[256];
+    private readonly float[] _rightRender = new float[256];
+    private readonly SKPoint[] _bottomPts = new SKPoint[BandCount];
+    private readonly SKPoint[] _topPts = new SKPoint[BandCount];
+
+    // --- Reusable SkiaSharp Objects ---
+    private readonly SKPaint _bgPaint = new();
+    private readonly SKPaint _starPaint = new() { IsAntialias = true };
+    private readonly SKPaint _auroraFillPaint = new() { IsAntialias = true, BlendMode = SKBlendMode.Plus };
+    private readonly SKPaint _auroraEdgePaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, BlendMode = SKBlendMode.Plus };
+    private readonly SKPaint _glowPaint = new() { BlendMode = SKBlendMode.Plus };
+    private readonly SKPaint _spikePaint = new() { IsAntialias = true, StrokeCap = SKStrokeCap.Round, StrokeWidth = 3.5f, BlendMode = SKBlendMode.Plus };
+    private readonly SKPaint _streakPaint = new() { IsAntialias = true, StrokeCap = SKStrokeCap.Round, BlendMode = SKBlendMode.Plus };
+    private readonly SKPaint _wavePaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, BlendMode = SKBlendMode.Plus };
+    private readonly SKPaint _barPaint = new() { IsAntialias = true };
+    private readonly SKPaint _reflectPaint = new() { IsAntialias = true };
+    private readonly SKPaint _peakPaint = new() { IsAntialias = true, Color = new SKColor(240, 253, 250, 230) };
+
+    private readonly SKMaskFilter _blur18 = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 18f);
+    private readonly SKMaskFilter _blur12 = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 12f);
+    private readonly SKMaskFilter _blur6 = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 6f);
+    private readonly SKMaskFilter _blur3 = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 3f);
+    private readonly SKMaskFilter _blur2_5 = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 2.5f);
+
+    private readonly SKPath _reusablePath = new();
+    private readonly SKPath _reusableEdgePath = new();
+
+    private int _cachedW;
+    private int _cachedH;
+
     // --- Render & Starfield State ---
-    private readonly DispatcherTimer _renderTimer;
     private readonly DispatcherTimer _hudHideTimer;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private double _lastFrameTime;
     private float _phase;
     private float _bassEnergy;
     private float _midEnergy;
     private float _highEnergy;
+    private bool _hudVisible = true;
 
     private struct Star { public float X, Y, Z, Hue; }
     private readonly Star[] _stars = new Star[240];
@@ -59,26 +94,25 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
-        // Precompute Hann window for clean FFT bins
         for (int i = 0; i < FftLength; i++)
             _window[i] = 0.5f * (1f - MathF.Cos(2f * MathF.PI * i / (FftLength - 1)));
 
-        // Initialize 3D starfield
         for (int i = 0; i < _stars.Length; i++)
             ResetStar(ref _stars[i], randomZ: true);
 
         StartAudioCapture();
 
-        _renderTimer = new DispatcherTimer(DispatcherPriority.Render)
-        {
-            Interval = TimeSpan.FromMilliseconds(16) // ~60 FPS
-        };
-        _renderTimer.Tick += (_, _) => SkiaCanvas.InvalidateVisual();
-        _renderTimer.Start();
+        // Sync directly to DWM VSync instead of DispatcherTimer
+        CompositionTarget.Rendering += OnCompositionRendering;
 
         _hudHideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
         _hudHideTimer.Tick += (_, _) => HideHud();
         _hudHideTimer.Start();
+    }
+
+    private void OnCompositionRendering(object? sender, EventArgs e)
+    {
+        SkiaCanvas.InvalidateVisual();
     }
 
     // =========================================================================
@@ -117,7 +151,6 @@ public partial class MainWindow : Window
                 float right = channels > 1 ? BitConverter.ToSingle(e.Buffer, offset + 4) : left;
                 float mono = (left + right) * 0.5f;
 
-                // Shift stereo oscilloscope ring buffer
                 int waveIdx = (_fftPos + f) % _leftWave.Length;
                 _leftWave[waveIdx] = left;
                 _rightWave[waveIdx] = right;
@@ -147,7 +180,6 @@ public partial class MainWindow : Window
 
         for (int b = 0; b < BandCount; b++)
         {
-            // Exponential frequency scaling across bins
             float t0 = (float)b / BandCount;
             float t1 = (float)(b + 1) / BandCount;
             int binStart = Math.Clamp((int)(MathF.Pow(10f, logMin + (logMax - logMin) * t0) * FftLength / sampleRate), 1, halfFft - 1);
@@ -161,11 +193,9 @@ public partial class MainWindow : Window
             }
 
             float avg = sum / (binEnd - binStart);
-            // Frequency tilt boost so highs dance cleanly alongside bass
             float tilt = 1f + (b / (float)BandCount) * 2.6f;
             float target = Math.Clamp(MathF.Sqrt(avg * 18f) * tilt, 0f, 1.35f);
 
-            // Asymmetric exponential attack & decay
             float coeff = target > _bands[b] ? 0.62f : 0.14f;
             _bands[b] += (target - _bands[b]) * coeff;
 
@@ -177,50 +207,70 @@ public partial class MainWindow : Window
     }
 
     // =========================================================================
-    // SKIASHARP RENDERING DISPATCHER
+    // GPU-ACCELERATED SKIASHARP RENDERING DISPATCHER
     // =========================================================================
-    private void SkiaCanvas_PaintSurface(object? sender, SKPaintSurfaceEventArgs e)
+    private void SkiaCanvas_PaintSurface(object? sender, SKPaintGLSurfaceEventArgs e)
     {
         SKCanvas canvas = e.Surface.Canvas;
-        int w = e.Info.Width;
-        int h = e.Info.Height;
+        int w = e.BackendRenderTarget.Width;
+        int h = e.BackendRenderTarget.Height;
+        if (w <= 0 || h <= 0) return;
 
-        float[] bandsCopy = new float[BandCount];
-        float[] peaksCopy = new float[BandCount];
-        float[] leftCopy = new float[_leftWave.Length];
-        float[] rightCopy = new float[_rightWave.Length];
+        // Delta-time normalization so animation speed stays identical at 60Hz, 120Hz, or 240Hz
+        double now = _clock.Elapsed.TotalSeconds;
+        float dt = _lastFrameTime == 0 ? 0.016f : Math.Clamp((float)(now - _lastFrameTime), 0.001f, 0.05f);
+        _lastFrameTime = now;
+        float timeScale = dt * 60f;
 
         lock (_audioLock)
         {
-            Array.Copy(_bands, bandsCopy, BandCount);
-            Array.Copy(_peaks, peaksCopy, BandCount);
-            Array.Copy(_leftWave, leftCopy, leftCopy.Length);
-            Array.Copy(_rightWave, rightCopy, rightCopy.Length);
+            Array.Copy(_bands, _bandsRender, BandCount);
+            Array.Copy(_peaks, _peaksRender, BandCount);
+            Array.Copy(_leftWave, _leftRender, _leftRender.Length);
+            Array.Copy(_rightWave, _rightRender, _rightRender.Length);
         }
 
-        // Compute normalized energy bands
-        _bassEnergy = AverageRange(bandsCopy, 0, 14);
-        _midEnergy = AverageRange(bandsCopy, 14, 52);
-        _highEnergy = AverageRange(bandsCopy, 52, BandCount);
-        _phase += 0.012f + _midEnergy * 0.045f;
+        _bassEnergy = AverageRange(_bandsRender, 0, 14);
+        _midEnergy = AverageRange(_bandsRender, 14, 52);
+        _highEnergy = AverageRange(_bandsRender, 52, BandCount);
+        _phase += (0.012f + _midEnergy * 0.045f) * timeScale;
 
-        // Deep polar night sky gradient background
-        using var bgPaint = new SKPaint
+        // Rebuild resolution-dependent shaders ONLY when window size changes
+        if (w != _cachedW || h != _cachedH)
         {
-            Shader = SKShader.CreateLinearGradient(
+            _cachedW = w;
+            _cachedH = h;
+
+            _bgPaint.Shader?.Dispose();
+            _bgPaint.Shader = SKShader.CreateLinearGradient(
                 new SKPoint(0, 0), new SKPoint(0, h),
                 new[] { new SKColor(4, 7, 16), new SKColor(8, 15, 32), new SKColor(5, 9, 19) },
-                SKShaderTileMode.Clamp)
-        };
-        canvas.DrawRect(0, 0, w, h, bgPaint);
+                SKShaderTileMode.Clamp);
+
+            float floorY = h * 0.72f;
+            float maxBarH = h * 0.56f;
+            _barPaint.Shader?.Dispose();
+            _barPaint.Shader = SKShader.CreateLinearGradient(
+                new SKPoint(0, floorY), new SKPoint(0, floorY - maxBarH),
+                new[] { new SKColor(16, 185, 129), new SKColor(56, 189, 248), new SKColor(168, 85, 247) },
+                SKShaderTileMode.Clamp);
+
+            _reflectPaint.Shader?.Dispose();
+            _reflectPaint.Shader = SKShader.CreateLinearGradient(
+                new SKPoint(0, floorY + 3f), new SKPoint(0, floorY + maxBarH * 0.35f),
+                new[] { new SKColor(52, 211, 153, 75), SKColors.Transparent },
+                SKShaderTileMode.Clamp);
+        }
+
+        canvas.DrawRect(0, 0, w, h, _bgPaint);
 
         switch (_currentMode)
         {
-            case 0: DrawNorthernLights(canvas, w, h, bandsCopy); break;
-            case 1: DrawRadialCyberHalo(canvas, w, h, bandsCopy); break;
-            case 2: DrawHyperdriveStarfield(canvas, w, h, bandsCopy); break;
-            case 3: DrawLiquidOscilloscope(canvas, w, h, leftCopy, rightCopy); break;
-            case 4: DrawNeonSpectrum(canvas, w, h, bandsCopy, peaksCopy); break;
+            case 0: DrawNorthernLights(canvas, w, h, _bandsRender); break;
+            case 1: DrawRadialCyberHalo(canvas, w, h, _bandsRender); break;
+            case 2: DrawHyperdriveStarfield(canvas, w, h, timeScale); break;
+            case 3: DrawLiquidOscilloscope(canvas, w, h, _leftRender, _rightRender); break;
+            case 4: DrawNeonSpectrum(canvas, w, h, _bandsRender, _peaksRender); break;
         }
     }
 
@@ -229,55 +279,39 @@ public partial class MainWindow : Window
     // =========================================================================
     private void DrawNorthernLights(SKCanvas canvas, int w, int h, float[] bands)
     {
-        // Subtle twinkling background stars
-        using var starPaint = new SKPaint { IsAntialias = true };
         for (int i = 0; i < 90; i++)
         {
             float sx = ((i * 7919) % 1000) / 1000f * w;
             float sy = ((i * 6271) % 1000) / 1000f * (h * 0.65f);
             byte alpha = (byte)(60 + 110 * MathF.Sin(_phase * 1.4f + i));
-            starPaint.Color = new SKColor(210, 235, 255, alpha);
-            canvas.DrawCircle(sx, sy, (i % 3 == 0) ? 1.6f : 1.0f, starPaint);
+            _starPaint.Color = new SKColor(210, 235, 255, alpha);
+            canvas.DrawCircle(sx, sy, (i % 3 == 0) ? 1.6f : 1.0f, _starPaint);
         }
 
-        // Three overlapping aurora curtains (Back Violet -> Mid Teal -> Front Emerald)
-        DrawAuroraCurtain(canvas, w, h, bands,
-            baseYRatio: 0.44f, heightScale: 0.42f, freqMult: 1.8f, phaseOffset: 0.0f,
-            bottomColor: new SKColor(16, 185, 129, 210),
-            midColor: new SKColor(139, 92, 246, 130),
-            blurSigma: 18f);
+        DrawAuroraCurtain(canvas, w, h, bands, 0.44f, 0.42f, 1.8f, 0.0f,
+            new SKColor(16, 185, 129, 210), new SKColor(139, 92, 246, 130), _blur18);
 
-        DrawAuroraCurtain(canvas, w, h, bands,
-            baseYRatio: 0.54f, heightScale: 0.48f, freqMult: 2.5f, phaseOffset: 2.1f,
-            bottomColor: new SKColor(52, 211, 153, 235),
-            midColor: new SKColor(56, 189, 248, 145),
-            blurSigma: 12f);
+        DrawAuroraCurtain(canvas, w, h, bands, 0.54f, 0.48f, 2.5f, 2.1f,
+            new SKColor(52, 211, 153, 235), new SKColor(56, 189, 248, 145), _blur12);
 
-        DrawAuroraCurtain(canvas, w, h, bands,
-            baseYRatio: 0.64f, heightScale: 0.52f, freqMult: 3.2f, phaseOffset: 4.3f,
-            bottomColor: new SKColor(110, 231, 183, 250),
-            midColor: new SKColor(168, 85, 247, 150),
-            blurSigma: 6f);
+        DrawAuroraCurtain(canvas, w, h, bands, 0.64f, 0.52f, 3.2f, 4.3f,
+            new SKColor(110, 231, 183, 250), new SKColor(168, 85, 247, 150), _blur6);
     }
 
     private void DrawAuroraCurtain(
         SKCanvas canvas, int w, int h, float[] bands,
         float baseYRatio, float heightScale, float freqMult, float phaseOffset,
-        SKColor bottomColor, SKColor midColor, float blurSigma)
+        SKColor bottomColor, SKColor midColor, SKMaskFilter blurFilter)
     {
         int segments = BandCount;
         float stepX = (float)w / (segments - 1);
         float baseY = h * baseYRatio;
-
-        var bottomPts = new SKPoint[segments];
-        var topPts = new SKPoint[segments];
 
         for (int i = 0; i < segments; i++)
         {
             float nx = (float)i / (segments - 1);
             float energy = bands[i];
 
-            // Flowing silk wave fold
             float wave = MathF.Sin(nx * MathF.PI * freqMult + _phase + phaseOffset) * (35f + _bassEnergy * 55f)
                        + MathF.Cos(nx * MathF.PI * (freqMult * 1.7f) - _phase * 0.7f) * 22f;
 
@@ -285,57 +319,48 @@ public partial class MainWindow : Window
             float by = baseY + wave;
             float ty = by - curtainHeight;
 
-            bottomPts[i] = new SKPoint(i * stepX, by);
-            topPts[i] = new SKPoint(i * stepX, ty);
+            _bottomPts[i] = new SKPoint(i * stepX, by);
+            _topPts[i] = new SKPoint(i * stepX, ty);
         }
 
-        using var path = new SKPath();
-        path.MoveTo(bottomPts[0]);
+        _reusablePath.Reset();
+        _reusablePath.MoveTo(_bottomPts[0]);
         for (int i = 1; i < segments; i++)
         {
-            var mid = new SKPoint((bottomPts[i - 1].X + bottomPts[i].X) * 0.5f, (bottomPts[i - 1].Y + bottomPts[i].Y) * 0.5f);
-            path.QuadTo(bottomPts[i - 1], mid);
+            var mid = new SKPoint((_bottomPts[i - 1].X + _bottomPts[i].X) * 0.5f, (_bottomPts[i - 1].Y + _bottomPts[i].Y) * 0.5f);
+            _reusablePath.QuadTo(_bottomPts[i - 1], mid);
         }
-        path.LineTo(bottomPts[^1]);
+        _reusablePath.LineTo(_bottomPts[^1]);
 
         for (int i = segments - 1; i >= 1; i--)
         {
-            var mid = new SKPoint((topPts[i].X + topPts[i - 1].X) * 0.5f, (topPts[i].Y + topPts[i - 1].Y) * 0.5f);
-            path.QuadTo(topPts[i], mid);
+            var mid = new SKPoint((_topPts[i].X + _topPts[i - 1].X) * 0.5f, (_topPts[i].Y + _topPts[i - 1].Y) * 0.5f);
+            _reusablePath.QuadTo(_topPts[i], mid);
         }
-        path.LineTo(topPts[0]);
-        path.Close();
+        _reusablePath.LineTo(_topPts[0]);
+        _reusablePath.Close();
 
-        using var fillPaint = new SKPaint
-        {
-            IsAntialias = true,
-            BlendMode = SKBlendMode.Plus,
-            MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, blurSigma),
-            Shader = SKShader.CreateLinearGradient(
-                new SKPoint(0, baseY + 40),
-                new SKPoint(0, baseY - h * heightScale),
-                new[] { bottomColor, midColor, SKColors.Transparent },
-                new[] { 0.0f, 0.45f, 1.0f },
-                SKShaderTileMode.Clamp)
-        };
-        canvas.DrawPath(path, fillPaint);
+        using var gradient = SKShader.CreateLinearGradient(
+            new SKPoint(0, baseY + 40),
+            new SKPoint(0, baseY - h * heightScale),
+            new[] { bottomColor, midColor, SKColors.Transparent },
+            new[] { 0.0f, 0.45f, 1.0f },
+            SKShaderTileMode.Clamp);
 
-        // Crisp luminous lower edge highlight
-        using var edgePath = new SKPath();
-        edgePath.MoveTo(bottomPts[0]);
+        _auroraFillPaint.MaskFilter = blurFilter;
+        _auroraFillPaint.Shader = gradient;
+        canvas.DrawPath(_reusablePath, _auroraFillPaint);
+        _auroraFillPaint.Shader = null;
+
+        _reusableEdgePath.Reset();
+        _reusableEdgePath.MoveTo(_bottomPts[0]);
         for (int i = 1; i < segments; i++)
-            edgePath.LineTo(bottomPts[i]);
+            _reusableEdgePath.LineTo(_bottomPts[i]);
 
-        using var edgePaint = new SKPaint
-        {
-            IsAntialias = true,
-            Style = SKPaintStyle.Stroke,
-            StrokeWidth = 2.5f + _highEnergy * 3f,
-            BlendMode = SKBlendMode.Plus,
-            Color = bottomColor.WithAlpha(220),
-            MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 3f)
-        };
-        canvas.DrawPath(edgePath, edgePaint);
+        _auroraEdgePaint.StrokeWidth = 2.5f + _highEnergy * 3f;
+        _auroraEdgePaint.Color = bottomColor.WithAlpha(220);
+        _auroraEdgePaint.MaskFilter = _blur3;
+        canvas.DrawPath(_reusableEdgePath, _auroraEdgePaint);
     }
 
     // =========================================================================
@@ -347,24 +372,14 @@ public partial class MainWindow : Window
         float cy = h * 0.5f;
         float baseRadius = MathF.Min(w, h) * 0.22f + _bassEnergy * 42f;
 
-        // Ambient core glow
-        using var glowPaint = new SKPaint
-        {
-            BlendMode = SKBlendMode.Plus,
-            Shader = SKShader.CreateRadialGradient(
-                new SKPoint(cx, cy), baseRadius * 2.2f,
-                new[] { new SKColor(52, 211, 153, 95), new SKColor(139, 92, 246, 40), SKColors.Transparent },
-                SKShaderTileMode.Clamp)
-        };
-        canvas.DrawCircle(cx, cy, baseRadius * 2.2f, glowPaint);
+        using var radial = SKShader.CreateRadialGradient(
+            new SKPoint(cx, cy), baseRadius * 2.2f,
+            new[] { new SKColor(52, 211, 153, 95), new SKColor(139, 92, 246, 40), SKColors.Transparent },
+            SKShaderTileMode.Clamp);
 
-        using var spikePaint = new SKPaint
-        {
-            IsAntialias = true,
-            StrokeCap = SKStrokeCap.Round,
-            StrokeWidth = 3.5f,
-            BlendMode = SKBlendMode.Plus
-        };
+        _glowPaint.Shader = radial;
+        canvas.DrawCircle(cx, cy, baseRadius * 2.2f, _glowPaint);
+        _glowPaint.Shader = null;
 
         int totalSpikes = BandCount * 2;
         for (int i = 0; i < totalSpikes; i++)
@@ -377,32 +392,25 @@ public partial class MainWindow : Window
             float sin = MathF.Sin(angle);
 
             float hue = (155f + (bandIdx / (float)BandCount) * 135f + _phase * 25f) % 360f;
-            spikePaint.Color = SKColor.FromHsl(hue, 88f, 62f);
+            _spikePaint.Color = SKColor.FromHsl(hue, 88f, 62f);
 
             canvas.DrawLine(
                 cx + cos * baseRadius,
                 cy + sin * baseRadius,
                 cx + cos * (baseRadius + len),
                 cy + sin * (baseRadius + len),
-                spikePaint);
+                _spikePaint);
         }
     }
 
     // =========================================================================
     // MODE 3: HYPERDRIVE STARFIELD
     // =========================================================================
-    private void DrawHyperdriveStarfield(SKCanvas canvas, int w, int h, float[] bands)
+    private void DrawHyperdriveStarfield(SKCanvas canvas, int w, int h, float timeScale)
     {
         float cx = w * 0.5f;
         float cy = h * 0.5f;
-        float speed = 0.008f + _bassEnergy * 0.045f + _midEnergy * 0.02f;
-
-        using var streakPaint = new SKPaint
-        {
-            IsAntialias = true,
-            StrokeCap = SKStrokeCap.Round,
-            BlendMode = SKBlendMode.Plus
-        };
+        float speed = (0.008f + _bassEnergy * 0.045f + _midEnergy * 0.02f) * timeScale;
 
         for (int i = 0; i < _stars.Length; i++)
         {
@@ -427,9 +435,9 @@ public partial class MainWindow : Window
             }
 
             float depth = 1f - s.Z;
-            streakPaint.StrokeWidth = 1f + depth * (3.5f + _bassEnergy * 3f);
-            streakPaint.Color = SKColor.FromHsl((s.Hue + _phase * 30f) % 360f, 85f, 55f + depth * 35f);
-            canvas.DrawLine(px, py, sx, sy, streakPaint);
+            _streakPaint.StrokeWidth = 1f + depth * (3.5f + _bassEnergy * 3f);
+            _streakPaint.Color = SKColor.FromHsl((s.Hue + _phase * 30f) % 360f, 85f, 55f + depth * 35f);
+            canvas.DrawLine(px, py, sx, sy, _streakPaint);
         }
     }
 
@@ -442,7 +450,7 @@ public partial class MainWindow : Window
     }
 
     // =========================================================================
-    // MODE 4: LIQUID SILK OSCILLOSCOPE (CHROMATIC RGB STRANDS)
+    // MODE 4: LIQUID SILK OSCILLOSCOPE
     // =========================================================================
     private void DrawLiquidOscilloscope(SKCanvas canvas, int w, int h, float[] left, float[] right)
     {
@@ -456,7 +464,7 @@ public partial class MainWindow : Window
 
     private void DrawWaveStrand(SKCanvas canvas, int w, float cy, float amp, float[] left, float[] right, float yOffset, SKColor color)
     {
-        using var path = new SKPath();
+        _reusablePath.Reset();
         float stepX = (float)w / (left.Length - 1);
 
         for (int i = 0; i < left.Length; i++)
@@ -464,20 +472,14 @@ public partial class MainWindow : Window
             float sample = (left[i] + right[(i + 16) % right.Length]) * 0.5f;
             float x = i * stepX;
             float y = cy + yOffset + sample * amp;
-            if (i == 0) path.MoveTo(x, y);
-            else path.LineTo(x, y);
+            if (i == 0) _reusablePath.MoveTo(x, y);
+            else _reusablePath.LineTo(x, y);
         }
 
-        using var paint = new SKPaint
-        {
-            IsAntialias = true,
-            Style = SKPaintStyle.Stroke,
-            StrokeWidth = 3.2f + _bassEnergy * 3f,
-            Color = color,
-            BlendMode = SKBlendMode.Plus,
-            MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 2.5f)
-        };
-        canvas.DrawPath(path, paint);
+        _wavePaint.StrokeWidth = 3.2f + _bassEnergy * 3f;
+        _wavePaint.Color = color;
+        _wavePaint.MaskFilter = _blur2_5;
+        canvas.DrawPath(_reusablePath, _wavePaint);
     }
 
     // =========================================================================
@@ -491,31 +493,16 @@ public partial class MainWindow : Window
         float barW = MathF.Max(3f, totalSlot * 0.72f);
         float startX = w * 0.06f;
 
-        using var barPaint = new SKPaint { IsAntialias = true };
-        using var peakPaint = new SKPaint { IsAntialias = true, Color = new SKColor(240, 253, 250, 230) };
-
         for (int i = 0; i < BandCount; i++)
         {
             float x = startX + i * totalSlot;
             float barH = MathF.Max(4f, bands[i] * maxBarH);
             float peakY = floorY - peaks[i] * maxBarH - 5f;
 
-            // Main upward bar
-            barPaint.Shader = SKShader.CreateLinearGradient(
-                new SKPoint(x, floorY), new SKPoint(x, floorY - barH),
-                new[] { new SKColor(16, 185, 129), new SKColor(56, 189, 248), new SKColor(168, 85, 247) },
-                SKShaderTileMode.Clamp);
-            canvas.DrawRoundRect(x, floorY - barH, barW, barH, 3f, 3f, barPaint);
-
-            // Subtle mirrored floor reflection
-            barPaint.Shader = SKShader.CreateLinearGradient(
-                new SKPoint(x, floorY + 3f), new SKPoint(x, floorY + barH * 0.35f),
-                new[] { new SKColor(52, 211, 153, 75), SKColors.Transparent },
-                SKShaderTileMode.Clamp);
-            canvas.DrawRoundRect(x, floorY + 3f, barW, barH * 0.35f, 3f, 3f, barPaint);
-
-            // Peak hold cap
-            canvas.DrawRoundRect(x, peakY, barW, 3f, 1.5f, 1.5f, peakPaint);
+            // Uses pre-cached resolution-wide gradient shaders (0 allocations per frame)
+            canvas.DrawRoundRect(x, floorY - barH, barW, barH, 3f, 3f, _barPaint);
+            canvas.DrawRoundRect(x, floorY + 3f, barW, barH * 0.35f, 3f, 3f, _reflectPaint);
+            canvas.DrawRoundRect(x, peakY, barW, 3f, 1.5f, 1.5f, _peakPaint);
         }
     }
 
@@ -567,14 +554,21 @@ public partial class MainWindow : Window
 
     private void ShowHud()
     {
-        Mouse.OverrideCursor = null;
-        HudBar.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(180)));
+        if (!_hudVisible)
+        {
+            _hudVisible = true;
+            Mouse.OverrideCursor = null;
+            HudBar.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(180)));
+        }
+
+        // Reset hide timer without recreating Storyboards on every mouse pixel
         _hudHideTimer.Stop();
         _hudHideTimer.Start();
     }
 
     private void HideHud()
     {
+        _hudVisible = false;
         if (_isFullscreen)
             Mouse.OverrideCursor = Cursors.None;
         HudBar.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(450)));
@@ -604,8 +598,28 @@ public partial class MainWindow : Window
 
     private void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        _renderTimer.Stop();
+        CompositionTarget.Rendering -= OnCompositionRendering;
+        _hudHideTimer.Stop();
         _capture?.StopRecording();
         _capture?.Dispose();
+
+        _bgPaint.Dispose();
+        _starPaint.Dispose();
+        _auroraFillPaint.Dispose();
+        _auroraEdgePaint.Dispose();
+        _glowPaint.Dispose();
+        _spikePaint.Dispose();
+        _streakPaint.Dispose();
+        _wavePaint.Dispose();
+        _barPaint.Dispose();
+        _reflectPaint.Dispose();
+        _peakPaint.Dispose();
+        _blur18.Dispose();
+        _blur12.Dispose();
+        _blur6.Dispose();
+        _blur3.Dispose();
+        _blur2_5.Dispose();
+        _reusablePath.Dispose();
+        _reusableEdgePath.Dispose();
     }
 }
