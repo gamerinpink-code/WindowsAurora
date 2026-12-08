@@ -3,8 +3,9 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:skia="clr-namespace:SkiaSharp.Views.WPF;assembly=SkiaSharp.Views.WPF"
         Title="AuroraVisualiser"
-        Width="1280" Height="720"
-        Background="#05070D"
+        Width="1280"
+        Height="720"
+        Background="#040710"
         WindowStartupLocation="CenterScreen"
         KeyDown="Window_KeyDown"
         MouseMove="Window_MouseMove"
@@ -12,58 +13,57 @@
         Closing="Window_Closing">
 
     <Grid>
-        <!-- GPU/Skia Visualizer Canvas -->
-        <skia:SKElement x:Name="SkiaCanvas" PaintSurface="SkiaCanvas_PaintSurface" />
+        <!-- GPU-Accelerated OpenGL/ANGLE SkiaSharp Surface -->
+        <skia:SKGLElement x:Name="SkiaCanvas"
+                          PaintSurface="SkiaCanvas_PaintSurface" />
 
         <!-- Auto-Hiding Floating HUD -->
         <Border x:Name="HudBar"
                 VerticalAlignment="Bottom"
                 HorizontalAlignment="Center"
                 Margin="0,0,0,28"
-                Padding="18,10"
-                CornerRadius="24"
-                Background="#AA0D1322"
-                BorderBrush="#336EE7B7"
+                Padding="16,10"
+                CornerRadius="14"
+                Background="#B80B1326"
+                BorderBrush="#3338BDF8"
                 BorderThickness="1">
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Button Content="◀"
+                        Click="PrevMode_Click"
+                        Padding="10,5"
+                        Margin="0,0,12,0"
+                        Foreground="#E2E8F0"
+                        Background="#2238BDF8"
+                        BorderThickness="0"
+                        Cursor="Hand" />
+
                 <TextBlock x:Name="ModeTitleText"
                            Text="1. Northern Lights (Aurora Ribbons)"
-                           Foreground="#E2E8F0"
-                           FontFamily="Segoe UI Semibold"
+                           Foreground="#F8FAFC"
                            FontSize="14"
+                           FontWeight="SemiBold"
                            VerticalAlignment="Center"
-                           Margin="0,0,18,0" />
+                           MinWidth="260"
+                           TextAlignment="Center" />
 
-                <Button Content="◀ Prev" Click="PrevMode_Click" Style="{DynamicResource HudBtn}" Margin="0,0,6,0"/>
-                <Button Content="Next ▶" Click="NextMode_Click" Style="{DynamicResource HudBtn}" Margin="0,0,14,0"/>
-                <Button x:Name="FullscreenBtn" Content="⛶ Fullscreen (F11)" Click="Fullscreen_Click" Style="{DynamicResource HudBtn}"/>
+                <Button Content="▶"
+                        Click="NextMode_Click"
+                        Padding="10,5"
+                        Margin="12,0,18,0"
+                        Foreground="#E2E8F0"
+                        Background="#2238BDF8"
+                        BorderThickness="0"
+                        Cursor="Hand" />
+
+                <Button x:Name="FullscreenBtn"
+                        Content="⛶ Fullscreen (F11)"
+                        Click="Fullscreen_Click"
+                        Padding="12,5"
+                        Foreground="#34D399"
+                        Background="#2210B981"
+                        BorderThickness="0"
+                        Cursor="Hand" />
             </StackPanel>
         </Border>
     </Grid>
-
-    <Window.Resources>
-        <Style x:Key="HudBtn" TargetType="Button">
-            <Setter Property="Background" Value="#22FFFFFF"/>
-            <Setter Property="Foreground" Value="#F8FAFC"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Padding" Value="12,6"/>
-            <Setter Property="FontFamily" Value="Segoe UI"/>
-            <Setter Property="FontSize" Value="12"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border Background="{TemplateBinding Background}" CornerRadius="14" Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter Property="Background" Value="#4434D399"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-    </Window.Resources>
 </Window>
